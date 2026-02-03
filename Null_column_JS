@@ -1,0 +1,125 @@
+CREATE OR REPLACE PROCEDURE
+  `dp-qa-derived-e0f9.qa_automation.qa_report_nulls_ccdp_entities`(
+    target_dataset STRING
+  )
+BEGIN
+
+-- DECLARE target_dataset STRING DEFAULT '';
+-- dp-qa-derived-e0f9.product_common_claim
+-- dp-dev-derived-ea49.product_common_claim_qa
+
+DECLARE table_count INT64;
+
+DECLARE table_names ARRAY<STRING> DEFAULT [
+  'table1',
+  'table2',
+  'table3'
+];
+
+-- create temp tables, one for all columns in table, another for null columns
+CREATE TEMP TABLE IF NOT EXISTS qa_c_not_nulls (
+  table_name STRING,
+  column_name STRING,
+  empty_column BOOL
+);
+
+CREATE TEMP TABLE IF NOT EXISTS qa_c_all (
+  table_name STRING,
+  column_name STRING,
+  empty_column BOOL
+);
+
+-- create final results table if needed
+CREATE TABLE IF NOT EXISTS
+  `dp-qa-derived-e0f9.qa_automation.qa_null_columns` (
+    dataset_name STRING,
+    table_name STRING,
+    column_name STRING,
+    empty_column BOOL,
+    update_time TIMESTAMP
+  );
+
+FOR loop_variable_name IN (
+  SELECT * FROM UNNEST(table_names)
+)
+DO
+
+  -- grab all the columns that are not null
+  EXECUTE IMMEDIATE FORMAT("""
+    INSERT INTO qa_c_not_nulls
+    SELECT
+      '%s' AS table_name,
+      column_name,
+      FALSE AS empty_column
+    FROM
+      `%s.%s` AS t,
+      UNNEST(
+        REGEXP_EXTRACT_ALL(
+          TO_JSON_STRING(t),
+          r'"(\\w+)":\\[?null\\]?'
+        )
+      ) AS column_name
+    GROUP BY
+      column_name
+  """,
+  loop_variable_name[0],
+  target_dataset,
+  loop_variable_name[0]
+  );
+
+  -- populate temp table with all column names and set to empty
+  EXECUTE IMMEDIATE FORMAT("""
+    INSERT INTO qa_c_all
+    WITH c_all AS (
+      SELECT
+        '%s' AS table_name,
+        REGEXP_REPLACE(field_path, r'.+\\.', '') AS column_name,
+        TRUE AS empty_column
+      FROM
+        `%s.INFORMATION_SCHEMA.COLUMN_FIELD_PATHS`
+      WHERE
+        table_name = '%s'
+        AND data_type IN (
+          'TIMESTAMP',
+          'INT64',
+          'DATETIME',
+          'STRING',
+          'BOOL',
+          'BYTES',
+          'NUMERIC'
+        )
+    )
+    SELECT * FROM c_all
+  """,
+  loop_variable_name[0],
+  target_dataset,
+  loop_variable_name[0]
+  );
+
+  EXECUTE IMMEDIATE """
+    MERGE qa_c_all AS a
+    USING qa_c_not_nulls AS n
+    ON a.column_name = n.column_name
+    WHEN MATCHED THEN
+      UPDATE SET a.empty_column = FALSE
+  """;
+
+  EXECUTE IMMEDIATE FORMAT("""
+    INSERT INTO
+      `dp-qa-derived-e0f9.qa_automation.qa_null_columns`
+    SELECT
+      '%s' AS dataset_name,
+      *,
+      CURRENT_TIMESTAMP() AS update_time
+    FROM
+      qa_c_all
+  """,
+  target_dataset
+  );
+
+  EXECUTE IMMEDIATE "TRUNCATE TABLE qa_c_all";
+  EXECUTE IMMEDIATE "TRUNCATE TABLE qa_c_not_nulls";
+
+END FOR;
+
+END;
